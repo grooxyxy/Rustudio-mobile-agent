@@ -1,0 +1,622 @@
+name: Android APK Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore:
+      - "CHANGELOG.md"
+      - "**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  XBUILD_REV: e67b501cbe0e9ca5436c223aa7ec0fe5e27544d1
+
+jobs:
+  android-checks:
+    name: Android Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-33 build-tools;35.0.0"
+
+      - name: Validate manifest, api-dump.json & Java/DEX compilation
+        run: |
+          set -euo pipefail
+          test -f api-dump.json
+          size=$(stat -c%s api-dump.json)
+          test "$size" -ge 1048576 || { echo "ERROR: api-dump.json too small ($size bytes)"; exit 1; }
+
+          python3 - << 'PY'
+          import re
+          from pathlib import Path
+          cargo_ver = re.search(r'version\s*=\s*"([^"]+)"', Path("Cargo.toml").read_text()).group(1)
+          manifest = Path("crates/rustudio-android/manifest.yaml").read_text()
+          m_ver = re.search(r'version_name:\s*"v?([^"]+)"', manifest).group(1)
+          assert cargo_ver == m_ver, f"Version mismatch: Cargo.toml={cargo_ver} vs manifest.yaml={m_ver}"
+          bad = [str(p) for p in Path("crates/rustudio-android/libs").rglob("*.so")]
+          assert not bad, f"Unexpected third-party .so files in libs/: {bad}"
+          print(f"OK: version={cargo_ver}, clean native-only libs/")
+          PY
+
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-33/android.jar"
+          D8="$ANDROID_HOME/build-tools/35.0.0/d8"
+          mkdir -p /tmp/java-check /tmp/dex-check
+          javac --release 11 -Xlint:deprecation -classpath "$ANDROID_JAR" -d /tmp/java-check \
+            crates/rustudio-android/java/com/logosforgestudios/rustudio/*.java
+          "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-check \
+            /tmp/java-check/com/logosforgestudios/rustudio/*.class
+          ls -lh /tmp/dex-check/classes.dex
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-unit-checks
+
+      - name: Install Linux audio/input dev headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+
+      - name: Run core, API, IntelliSense & import unit tests
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
+          CARGO_INCREMENTAL: 0
+        run: |
+          cargo test --locked -p rustudio-core --lib api
+          cargo test --locked -p rustudio-core --lib rustudio_settings
+          cargo test --locked -p rustudio-render --lib gpu_caps
+          cargo test --locked --lib luau_intellisense
+          cargo test --locked --lib import_studio
+
+  build-arch:
+    name: Build Native Lib (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-33 build-tools;35.0.0"
+
+      - name: Set up Rust (Android targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm pkg-config libasound2-dev zstd
+
+      - name: Cache Cargo & xbuild NDK
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-release-${{ matrix.arch }}
+          workspaces: ". -> target/x/release/android/${{ matrix.arch }}/cargo"
+          cache-directories: |
+            ~/.cache/x
+
+      - name: Cache xbuild binary
+        id: xbuild-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/x
+          key: xbuild-${{ runner.os }}-${{ env.XBUILD_REV }}
+
+      - name: Install xbuild
+        if: steps.xbuild-cache.outputs.cache-hit != 'true'
+        run: cargo install --git https://github.com/rust-mobile/xbuild --rev "$XBUILD_REV" xbuild
+
+      - name: Compile Java sources to classes.dex
+        run: |
+          set -euo pipefail
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-33/android.jar"
+          D8="$ANDROID_HOME/build-tools/35.0.0/d8"
+          mkdir -p /tmp/java-classes /tmp/dex-out
+          javac --release 11 -classpath "$ANDROID_JAR" -d /tmp/java-classes \
+            crates/rustudio-android/java/com/logosforgestudios/rustudio/*.java
+          "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-out \
+            /tmp/java-classes/com/logosforgestudios/rustudio/*.class
+          cp /tmp/dex-out/classes.dex crates/rustudio-android/classes.dex
+
+      - name: Build release APK for ${{ matrix.arch }}
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+        run: |
+          set -euo pipefail
+          x build -p rustudio-android --platform android --arch "${{ matrix.arch }}" --format apk --release
+          apk="target/x/release/android/rustudio-android.apk"
+          test -f "$apk"
+          mkdir -p dist
+          cp "$apk" "dist/raw-${{ matrix.arch }}.apk"
+
+      - name: Upload intermediate arch APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-apk-${{ matrix.arch }}
+          path: dist/raw-${{ matrix.arch }}.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  build-32bit:
+    name: Build Native Lib (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [armeabi-v7a, x86]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust (32-bit Android targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-linux-androideabi,i686-linux-android
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm pkg-config libasound2-dev zstd
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-release-${{ matrix.abi }}
+
+      - name: Build librustudio_android.so for ${{ matrix.abi }}
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "::error::Android NDK not found"
+            exit 1
+          fi
+
+          chmod +x tools/android/build-32bit.sh
+          bash tools/android/build-32bit.sh "${{ matrix.abi }}"
+          test -s "target/android-32bit/${{ matrix.abi }}/librustudio_android.so"
+
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.abi }}
+          path: target/android-32bit/${{ matrix.abi }}/librustudio_android.so
+          if-no-files-found: error
+          retention-days: 1
+
+  universal-apk:
+    name: Package & Sign Release APKs (Universal + Per-ABI)
+    needs: [android-checks, build-arch, build-32bit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-33 build-tools;35.0.0"
+
+      - name: Download arm64 raw APK
+        uses: actions/download-artifact@v4
+        with:
+          name: raw-apk-arm64
+          path: dist
+
+      - name: Download x64 raw APK
+        uses: actions/download-artifact@v4
+        with:
+          name: raw-apk-x64
+          path: dist
+
+      - name: Download 32-bit native libraries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: dist/native
+
+      - name: Compile fresh classes.dex
+        run: |
+          set -euo pipefail
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-33/android.jar"
+          D8="$ANDROID_HOME/build-tools/35.0.0/d8"
+          mkdir -p /tmp/java-classes /tmp/dex-out dist/dex
+          javac --release 11 -classpath "$ANDROID_JAR" -d /tmp/java-classes \
+            crates/rustudio-android/java/com/logosforgestudios/rustudio/*.java
+          "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-out \
+            /tmp/java-classes/com/logosforgestudios/rustudio/*.class
+          cp /tmp/dex-out/classes*.dex dist/dex/
+          ls -lh dist/dex/
+
+      - name: Merge, split per-ABI, 16KB align & sign all 5 APKs
+        id: pack
+        env:
+          SIGNING_PEM: ${{ secrets.ANDROID_SIGNING_PEM }}
+        run: |
+          set -euo pipefail
+          VER=$(python3 -c 'import re, pathlib; print(re.search(r"version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text()).group(1))')
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+          ZIPALIGN="$ANDROID_HOME/build-tools/35.0.0/zipalign"
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          ARM64="dist/raw-arm64.apk"
+          X64="dist/raw-x64.apk"
+          MERGED="dist/merged-universal.apk"
+
+          # Patch AndroidManifest.xml with extractNativeLibs="false", SAF DocumentsProvider,
+          # and McpForegroundService, since xbuild e67b501 does not support these fields in manifest.yaml.
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 20 "https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar" -o /tmp/apktool.jar
+          java -jar /tmp/apktool.jar d -s -f "$ARM64" -o /tmp/apk-decoded
+          python3 - /tmp/apk-decoded/AndroidManifest.xml << 'PYMANIFEST'
+          import sys, xml.etree.ElementTree as ET
+          path = sys.argv[1]
+          ANDROID_NS = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", ANDROID_NS)
+          tree = ET.parse(path)
+          root = tree.getroot()
+          a_name = f"{{{ANDROID_NS}}}name"
+          # 1. Store native .so libraries uncompressed and 16 KB page-aligned (extractNativeLibs="false")
+          # so Android maps original-size libraries directly from the APK on 4 KB and 16 KB devices.
+          app_el = root.find("application")
+          if app_el is not None:
+              app_el.attrib[f"{{{ANDROID_NS}}}extractNativeLibs"] = "false"
+              # Register RustudioDocumentsProvider (Android SAF storage roots)
+              provider_cls = "com.logosforgestudios.rustudio.RustudioDocumentsProvider"
+              existing = [p for p in app_el.findall("provider") if p.attrib.get(a_name) == provider_cls]
+              if not existing:
+                  provider_el = ET.SubElement(app_el, "provider", {
+                      a_name: provider_cls,
+                      f"{{{ANDROID_NS}}}authorities": "com.logosforgestudios.rustudio.documents",
+                      f"{{{ANDROID_NS}}}exported": "true",
+                      f"{{{ANDROID_NS}}}grantUriPermissions": "true",
+                      f"{{{ANDROID_NS}}}permission": "android.permission.MANAGE_DOCUMENTS",
+                  })
+                  if_el = ET.SubElement(provider_el, "intent-filter")
+                  ET.SubElement(if_el, "action", {a_name: "android.content.action.DOCUMENTS_PROVIDER"})
+
+              # 2. Register McpForegroundService (keeps MCP bridge alive in background)
+              mcp_service_cls = "com.logosforgestudios.rustudio.McpForegroundService"
+              existing_mcp_svc = [s for s in app_el.findall("service") if s.attrib.get(a_name) == mcp_service_cls]
+              if not existing_mcp_svc:
+                  ET.SubElement(app_el, "service", {
+                      a_name: mcp_service_cls,
+                      f"{{{ANDROID_NS}}}exported": "false",
+                      f"{{{ANDROID_NS}}}stopWithTask": "true",
+                      f"{{{ANDROID_NS}}}foregroundServiceType": "dataSync",
+                  })
+
+          tree.write(path, encoding="utf-8", xml_declaration=True)
+          PYMANIFEST
+          java -jar /tmp/apktool.jar b --use-aapt2 /tmp/apk-decoded -o /tmp/apk-manifest-patched.apk
+
+          python3 - "$ARM64" "$X64" "$MERGED" "dist/dex" "/tmp/apk-manifest-patched.apk" << 'PY'
+          import pathlib, sys, zipfile
+          arm64_apk, x64_apk, dst, dex_path, patched_apk = sys.argv[1:6]
+          # Store .so, resources.arsc, and classes*.dex uncompressed (ZIP_STORED) at original size.
+          stored = (".so", ".arsc", ".dex")
+          written = set()
+
+          with zipfile.ZipFile(patched_apk, "r") as zpatch, \
+               zipfile.ZipFile(arm64_apk, "r") as zarm, \
+               zipfile.ZipFile(x64_apk, "r") as zx64, \
+               zipfile.ZipFile(dst, "w") as zout:
+
+              # Copy aapt2-compiled AndroidManifest.xml, resources.arsc, and res/* together
+              # from the patched APK so manifest resource IDs and resources.arsc always match.
+              for item in zpatch.infolist():
+                  n = item.filename
+                  if n == "AndroidManifest.xml" or n == "resources.arsc" or n.startswith("res/"):
+                      zi = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0))
+                      zi.compress_type = zipfile.ZIP_STORED if n.endswith(stored) else zipfile.ZIP_DEFLATED
+                      zout.writestr(zi, zpatch.read(n))
+                      written.add(n)
+
+              # Copy remaining assets and arm64 native libraries from arm64 APK
+              for item in zarm.infolist():
+                  n = item.filename
+                  if n in written or n.endswith(".dex"):
+                      continue
+                  if n.startswith("META-INF/") and (
+                      n.endswith((".SF", ".RSA", ".DSA", ".EC")) or n == "META-INF/MANIFEST.MF"
+                  ):
+                      continue
+                  zi = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0))
+                  zi.compress_type = zipfile.ZIP_STORED if n.endswith(stored) else zipfile.ZIP_DEFLATED
+                  zout.writestr(zi, zarm.read(n))
+                  written.add(n)
+
+              # Merge x86_64 native libraries from x64 APK (ZIP_STORED)
+              for item in zx64.infolist():
+                  n = item.filename
+                  if not n.startswith("lib/x86_64/") or n in written:
+                      continue
+                  zi = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0))
+                  zi.compress_type = zipfile.ZIP_STORED
+                  zout.writestr(zi, zx64.read(n))
+                  written.add(n)
+
+              for abi in ("armeabi-v7a", "x86"):
+                  so_src = pathlib.Path(f"dist/native/native-{abi}/librustudio_android.so")
+                  assert so_src.is_file(), f"missing 32-bit library for {abi}: {so_src}"
+                  dst_name = f"lib/{abi}/librustudio_android.so"
+                  zi = zipfile.ZipInfo(dst_name, date_time=(2026, 1, 1, 0, 0, 0))
+                  zi.compress_type = zipfile.ZIP_STORED
+                  zout.writestr(zi, so_src.read_bytes())
+                  written.add(dst_name)
+
+              # Pack fresh uncompressed classes*.dex
+              for dex_file in sorted(pathlib.Path(dex_path).glob("classes*.dex")):
+                  zi = zipfile.ZipInfo(dex_file.name, date_time=(2026, 1, 1, 0, 0, 0))
+                  zi.compress_type = zipfile.ZIP_STORED
+                  zout.writestr(zi, dex_file.read_bytes())
+          PY
+
+          # Split the merged unsigned universal APK into 4 single-ABI APKs so
+          # users can download & install the small architecture-specific APK
+          # (prevents mobile download truncation / "package appears to be invalid").
+          mkdir -p dist/out
+          python3 - "$MERGED" "dist/out" "$VER" << 'PY'
+          import pathlib, sys, zipfile
+          merged_apk, out_dir, ver = sys.argv[1:4]
+          out_dir = pathlib.Path(out_dir)
+          stored = (".so", ".arsc", ".dex")
+          abis = ("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+          with zipfile.ZipFile(merged_apk, "r") as zin:
+              entries = [(info, zin.read(info.filename)) for info in zin.infolist()]
+          for abi in abis:
+              dst = out_dir / f"rustudio-v{ver}-{abi}-unsigned.apk"
+              prefix = f"lib/{abi}/"
+              with zipfile.ZipFile(dst, "w") as zout:
+                  for info, data in entries:
+                      n = info.filename
+                      if n.startswith("lib/") and not n.startswith(prefix):
+                          continue
+                      zi = zipfile.ZipInfo(n, date_time=info.date_time)
+                      zi.compress_type = zipfile.ZIP_STORED if n.endswith(stored) else zipfile.ZIP_DEFLATED
+                      zi.external_attr = info.external_attr
+                      zout.writestr(zi, data)
+              print(f"Packed per-ABI unsigned APK: {dst}")
+          PY
+
+          # Prepare signing keystore once for all 5 APKs (universal + 4 per-ABI)
+          KS_ARGS=()
+          if [ -n "${SIGNING_PEM:-}" ]; then
+            printf '%s\n' "$SIGNING_PEM" > /tmp/signing.pem
+            openssl pkcs12 -export -in /tmp/signing.pem -inkey /tmp/signing.pem \
+              -out /tmp/signing.p12 -name rustudio -passout pass:rustudio_ci
+            KS_ARGS=(--ks /tmp/signing.p12 --ks-type PKCS12 --ks-pass pass:rustudio_ci --key-pass pass:rustudio_ci)
+          else
+            echo "::error::ANDROID_SIGNING_PEM secret is required to build release-signed APKs (debug/test signing is disabled)"
+            exit 1
+          fi
+
+          align_and_sign() {
+            local unsigned_apk="$1"
+            local signed_apk="$2"
+            local aligned_apk="${signed_apk%.apk}-aligned.apk"
+            # 16 KB page alignment (-P 16) for uncompressed .so libs + 4-byte alignment for resources.arsc & classes*.dex
+            "$ZIPALIGN" -P 16 -f 4 "$unsigned_apk" "$aligned_apk"
+            "$ZIPALIGN" -c -P 16 4 "$aligned_apk"
+            "$APKSIGNER" sign "${KS_ARGS[@]}" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$signed_apk" "$aligned_apk"
+            rm -f "$aligned_apk" "$unsigned_apk"
+            local verify_out
+            verify_out=$("$APKSIGNER" verify --verbose --min-sdk-version 26 "$signed_apk")
+            echo "$verify_out"
+            grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" <<< "$verify_out" || { echo "ERROR: v2 verify failed for $signed_apk"; exit 1; }
+            grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" <<< "$verify_out" || { echo "ERROR: v3 verify failed for $signed_apk"; exit 1; }
+            unzip -t "$signed_apk" > /dev/null
+            "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$signed_apk" > /dev/null
+            ls -lh "$signed_apk"
+          }
+
+          align_and_sign "$MERGED" "dist/out/rustudio-v${VER}-universal-release.apk"
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            align_and_sign "dist/out/rustudio-v${VER}-${abi}-unsigned.apk" "dist/out/rustudio-v${VER}-${abi}-release.apk"
+          done
+
+          rm -f /tmp/signing.pem /tmp/signing.p12 /tmp/ci-test.jks
+
+          # Verify all 5 APKs (universal + 4 per-ABI) are signed with the exact same key
+          UNI_CERT=$("$APKSIGNER" verify --print-certs "dist/out/rustudio-v${VER}-universal-release.apk" | grep "Signer #1 certificate SHA-256 digest:")
+          echo "Universal cert: $UNI_CERT"
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            ABI_CERT=$("$APKSIGNER" verify --print-certs "dist/out/rustudio-v${VER}-${abi}-release.apk" | grep "Signer #1 certificate SHA-256 digest:")
+            if [ "$ABI_CERT" != "$UNI_CERT" ]; then
+              echo "::error::Signing key mismatch on ${abi} APK ($ABI_CERT != $UNI_CERT)"
+              exit 1
+            fi
+          done
+          echo "VERIFIED: All 5 APKs share the identical release signing certificate"
+
+          (cd dist/out && sha256sum rustudio-v${VER}-*-release.apk > SHA256SUMS-android.txt && cat SHA256SUMS-android.txt)
+          rm -rf "$ARM64" "$X64" "dist/dex"
+
+      - name: Verify All 5 Signed APKs (universal + 4 per-ABI)
+        run: |
+          VER="${{ steps.pack.outputs.version }}"
+          python3 - "dist/out" "$VER" << 'PY'
+          import pathlib, sys, zipfile
+          out_dir = pathlib.Path(sys.argv[1])
+          ver = sys.argv[2]
+          expected = {
+              f"rustudio-v{ver}-universal-release.apk": ("arm64-v8a", "armeabi-v7a", "x86_64", "x86"),
+              f"rustudio-v{ver}-arm64-v8a-release.apk": ("arm64-v8a",),
+              f"rustudio-v{ver}-armeabi-v7a-release.apk": ("armeabi-v7a",),
+              f"rustudio-v{ver}-x86_64-release.apk": ("x86_64",),
+              f"rustudio-v{ver}-x86-release.apk": ("x86",),
+          }
+          for fname, req_abis in expected.items():
+              apk = out_dir / fname
+              assert apk.is_file(), f"missing APK: {apk}"
+              with zipfile.ZipFile(apk, "r") as z:
+                  names = z.namelist()
+                  assert "assets/api-dump.json" in names, f"{fname}: assets/api-dump.json missing"
+                  assert z.getinfo("assets/api-dump.json").file_size >= 1024 * 1024, f"{fname}: api-dump.json too small"
+                  dexes = [n for n in names if n.startswith("classes") and n.endswith(".dex")]
+                  assert "classes.dex" in dexes, f"{fname}: classes.dex missing"
+                  for d in dexes:
+                      assert z.getinfo(d).compress_type == zipfile.ZIP_STORED, f"{fname}: {d} not stored"
+                  sos = sorted(n for n in names if n.endswith(".so"))
+                  for abi in req_abis:
+                      assert f"lib/{abi}/librustudio_android.so" in sos, f"{fname}: missing {abi} .so in {sos}"
+                  if len(req_abis) == 1:
+                      prefix = f"lib/{req_abis[0]}/"
+                      assert all(s.startswith(prefix) for s in sos), f"{fname}: unexpected extra ABIs in {sos}"
+                  for s in sos:
+                      low = s.lower()
+                      assert not any(b in low for b in ("turnip", "freedreno", "panvk", "panfrost", "adrenotools", "hook_impl", "main_hook", "discord")), f"forbidden lib: {s}"
+                      assert z.getinfo(s).compress_type == zipfile.ZIP_STORED, f"{fname}: {s} not stored uncompressed"
+                  assert z.getinfo("resources.arsc").compress_type == zipfile.ZIP_STORED, f"{fname}: resources.arsc not stored"
+                  print("VERIFIED APK:", fname, "libs:", sos)
+          PY
+          AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          MANIFEST_DUMP=$("$AAPT2" dump xmltree "dist/out/rustudio-v${VER}-universal-release.apk" --file AndroidManifest.xml)
+          for needle in \
+            "com.logosforgestudios.rustudio.RustudioDocumentsProvider" \
+            "com.logosforgestudios.rustudio.documents" \
+            "android.permission.MANAGE_DOCUMENTS" \
+            "android.content.action.DOCUMENTS_PROVIDER" \
+            "com.logosforgestudios.rustudio.McpForegroundService" \
+            "android.permission.POST_NOTIFICATIONS" \
+            "android.permission.FOREGROUND_SERVICE" \
+            "android.permission.FOREGROUND_SERVICE_DATA_SYNC" \
+            "extractNativeLibs"; do
+            grep -q "$needle" <<< "$MANIFEST_DUMP" || { echo "ERROR: missing $needle in AndroidManifest.xml"; exit 1; }
+          done
+          grep -qE 'extractNativeLibs.*=false' <<< "$MANIFEST_DUMP" || { echo "ERROR: extractNativeLibs!=false in AndroidManifest.xml"; exit 1; }
+          echo "VERIFIED AndroidManifest.xml SAF DocumentsProvider and McpForegroundService entries"
+
+      - name: Upload Signed APK (arm64-v8a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v${{ steps.pack.outputs.version }}-arm64-v8a-release
+          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-arm64-v8a-release.apk
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Signed APK (armeabi-v7a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v${{ steps.pack.outputs.version }}-armeabi-v7a-release
+          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-armeabi-v7a-release.apk
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Signed APK (x86_64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v${{ steps.pack.outputs.version }}-x86_64-release
+          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-x86_64-release.apk
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Signed APK (x86)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v${{ steps.pack.outputs.version }}-x86-release
+          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-x86-release.apk
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Signed APK (universal)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v${{ steps.pack.outputs.version }}-universal-release
+          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-universal-release.apk
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Android SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v${{ steps.pack.outputs.version }}-android-sha256sums
+          path: dist/out/SHA256SUMS-android.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  release-android:
+    name: Publish Android APKs to GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [universal-apk]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read workspace version
+        id: ver
+        run: |
+          VER=$(python3 -c 'import re, pathlib; print(re.search(r"version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text()).group(1))')
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+      - name: Download Signed Release APKs and SHA256SUMS
+        uses: actions/download-artifact@v4
+        with:
+          pattern: rustudio-v${{ steps.ver.outputs.version }}-*
+          merge-multiple: true
+          path: dist
+      - name: Upload APKs and SHA256SUMS to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          shopt -s nullglob
+          FILES=(dist/rustudio-v${{ steps.ver.outputs.version }}-*-release.apk dist/SHA256SUMS-android.txt)
+          test "${#FILES[@]}" -eq 6 || { echo "ERROR: expected 5 APKs + SHA256SUMS-android.txt, got ${#FILES[@]}"; ls -la dist; exit 1; }
+          (cd dist && sha256sum -c SHA256SUMS-android.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" "${FILES[@]}" --title "Rustudio $TAG" --generate-notes
+          fi
