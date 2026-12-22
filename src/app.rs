@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{Key, KeyboardShortcut, Modifiers, RichText};
 use egui_dock::{DockArea, DockState, TabViewer};
@@ -19,6 +19,13 @@ use rustudio_render::render::MeshKind;
 use crate::selftest::SelfTest;
 use crate::studio_ui::theme;
 use crate::viewport::GizmoDrag;
+
+#[cfg(any(target_os = "android", test))]
+fn frame_interval_for_fps_cap(fps_cap: Option<f32>) -> Option<Duration> {
+    fps_cap
+        .filter(|fps| fps.is_finite() && *fps >= 1.0)
+        .map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps)))
+}
 
 pub use rustudio_core::log::{Level, LogLine, tee_log};
 
@@ -7347,8 +7354,17 @@ impl RustudioApp {
             || ed.plugin_ui.has_queued_input()
             || ed.plugin_bar.icons.busy();
         if high_priority_repaint {
-            let _ = fps_cap;
-            ctx.request_repaint();
+            #[cfg(target_os = "android")]
+            if let Some(delay) = frame_interval_for_fps_cap(fps_cap) {
+                ctx.request_repaint_after(delay);
+            } else {
+                ctx.request_repaint();
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = fps_cap;
+                ctx.request_repaint();
+            }
         } else if ed.fps >= 0.5 {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
@@ -8358,8 +8374,16 @@ pub(crate) fn coalesce_pointer_moves(events: &mut Vec<egui::Event>) {
 
 #[cfg(test)]
 mod playtest_touch_tests {
-    use super::coalesce_touch_moves;
+    use super::{coalesce_touch_moves, frame_interval_for_fps_cap};
     use egui::{Event, Pos2, TouchDeviceId, TouchId, TouchPhase};
+
+    #[test]
+    fn mobile_frame_cap_paces_continuous_repaints() {
+        let interval = frame_interval_for_fps_cap(Some(30.0)).expect("30 FPS interval");
+        assert!((interval.as_secs_f32() - 1.0 / 30.0).abs() < 1e-6);
+        assert_eq!(frame_interval_for_fps_cap(None), None);
+        assert_eq!(frame_interval_for_fps_cap(Some(0.0)), None);
+    }
 
     fn touch(id: u64, phase: TouchPhase, x: f32, y: f32) -> Event {
         Event::Touch {

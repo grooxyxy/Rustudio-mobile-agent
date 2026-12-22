@@ -1331,14 +1331,16 @@ fn choice_default(key: &str) -> Option<&'static str> {
     choice_default_for(key, weak_gpu(), cfg!(target_os = "android"))
 }
 
-/// `choice_default` by its inputs: full quality control stays in the user's
-/// hands on every platform (including Android and low-end GPUs) — Graphics
-/// quality defaults to `"custom"` and 3D resolution defaults to `"100"`
-/// (100% Native) unless the user explicitly selects another preset or scale.
+/// Android defaults leave GPU and memory headroom for mobile hardware; the
+/// values remain ordinary defaults, so environment and saved user choices
+/// continue to take precedence.
 fn choice_default_for(key: &str, _weak: bool, android: bool) -> Option<&'static str> {
     match key {
-        "quality" => Some("custom"),
-        "present" => Some(if android { "novsync" } else { "mailbox" }),
+        "quality" => Some(if android { "automatic" } else { "custom" }),
+        "resolution" if android => Some("75"),
+        "detail" | "texture_quality" if android => Some("low"),
+        "fps" if android => Some("30"),
+        "present" => Some(if android { "fifo" } else { "mailbox" }),
         "virtual_mouse_sensitivity" => Some("1.0x"),
         "virtual_mouse_scroll_speed" => Some("1.0x"),
         "display_cutout_mode" => Some("safe_pad"),
@@ -1968,11 +1970,22 @@ pub const FPS_PRESETS: &[(&str, &str)] = &[
     ("360", "360 FPS"),
 ];
 
+/// Resolve the frame limit by environment, saved user choice, then platform
+/// default. "unlimited" or invalid values mean no cap.
+fn fps_limit_from_values(
+    env_val: Option<&str>,
+    saved_val: Option<&str>,
+    default_val: Option<&str>,
+) -> Option<f32> {
+    env_val.or(saved_val).or(default_val).and_then(parse_fps)
+}
+
 /// The Editor frame limit in frames per second (None: Unlimited). A preset
-/// or a typed number, from RUSTUDIO_PERF_FPS or the saved setting.
+/// or a typed number, from `RUSTUDIO_PERF_FPS`, the saved setting, or platform default.
 pub fn fps_limit() -> Option<f32> {
-    let v = env("RUSTUDIO_PERF_FPS").or_else(|| saved("fps")?.as_str().map(str::to_owned))?;
-    parse_fps(&v)
+    let env_val = env("RUSTUDIO_PERF_FPS");
+    let saved_val = saved("fps").and_then(|v| v.as_str().map(str::to_owned));
+    fps_limit_from_values(env_val.as_deref(), saved_val.as_deref(), choice_default("fps"))
 }
 
 /// "144", "144 FPS", "97.5" → frames per second; "unlimited", 0 or junk → None.
@@ -2045,30 +2058,34 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Full quality control stays in the user's hands on all platforms:
-    /// neither Android nor weak-GPU forces "automatic" quality or "75%" resolution.
+    /// Android defaults should leave headroom on mobile GPUs while keeping
+    /// desktop choices unchanged. Explicit saved/environment choices win.
     #[test]
-    fn performance_defaults_follow_the_platform() {
-        for (weak, android) in [(false, false), (true, false), (false, true), (true, true)] {
-            assert_eq!(choice_default_for("quality", weak, android), Some("custom"));
-            assert_eq!(choice_default_for("resolution", weak, android), None);
-            assert_eq!(choice_default_for("detail", weak, android), None);
-            assert_eq!(choice_default_for("view_distance", weak, android), None);
-            assert_eq!(choice_default_for("aa", weak, android), None);
-            assert_eq!(choice_default_for("texture_quality", weak, android), None);
-            assert_eq!(
-                choice_default_for("present", weak, android),
-                Some(if android { "novsync" } else { "mailbox" })
-            );
+    fn android_performance_defaults_target_mobile_hardware() {
+        for weak in [false, true] {
+            assert_eq!(choice_default_for("quality", weak, true), Some("automatic"));
+            assert_eq!(choice_default_for("resolution", weak, true), Some("75"));
+            assert_eq!(choice_default_for("detail", weak, true), Some("low"));
+            assert_eq!(choice_default_for("texture_quality", weak, true), Some("low"));
+            assert_eq!(choice_default_for("fps", weak, true), Some("30"));
+            assert_eq!(choice_default_for("present", weak, true), Some("fifo"));
         }
-        // Every default is one of its row's choices.
-        for key in ["quality", "resolution", "view_distance", "aa", "texture_quality", "present"] {
+        for weak in [false, true] {
+            assert_eq!(choice_default_for("quality", weak, false), Some("custom"));
+            assert_eq!(choice_default_for("resolution", weak, false), None);
+            assert_eq!(choice_default_for("detail", weak, false), None);
+            assert_eq!(choice_default_for("texture_quality", weak, false), None);
+            assert_eq!(choice_default_for("fps", weak, false), None);
+            assert_eq!(choice_default_for("present", weak, false), Some("mailbox"));
+        }
+
+        // Every mobile default is a valid setting, and explicit choices retain precedence.
+        for key in ["quality", "resolution", "detail", "texture_quality", "fps", "present"] {
             let OptKind::Choice(items) = opt(key).kind else { panic!("{key} is a choice") };
-            for (weak, android) in [(false, false), (true, false), (false, true), (true, true)] {
-                if let Some(d) = choice_default_for(key, weak, android) {
-                    assert!(items.iter().any(|(id, _)| *id == d), "{key}: {d}");
-                }
-            }
+            let default = choice_default_for(key, true, true).expect("Android default");
+            assert!(items.iter().any(|(id, _)| *id == default), "{key}: {default}");
+            assert_eq!(resolve_choice_index(key, items, None, Some(items[0].0), Some(default)), 0);
+            assert_eq!(resolve_choice_index(key, items, Some(items[1].0), None, Some(default)), 1);
         }
     }
 
@@ -2089,6 +2106,14 @@ mod tests {
         assert!((parse_resolution_scale("0") - 1.0).abs() < 1e-6);
         assert!((parse_resolution_scale("10") - 0.25).abs() < 1e-6);
         assert!((parse_resolution_scale("200") - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fps_limit_defaults_to_mobile_cap_but_honors_overrides() {
+        assert_eq!(fps_limit_from_values(None, None, Some("30")), Some(30.0));
+        assert_eq!(fps_limit_from_values(None, Some("45"), Some("30")), Some(45.0));
+        assert_eq!(fps_limit_from_values(Some("60"), Some("45"), Some("30")), Some(60.0));
+        assert_eq!(fps_limit_from_values(Some("unlimited"), Some("45"), Some("30")), None);
     }
 
     #[test]

@@ -690,21 +690,20 @@ Settings > rustudio, and the MicroProfiler). What a phone gets from it:
   display's rate at full resolution, and at a phone's pixel density three
   quarters reads as sharp. The dialog's choice (100 / 75 / 50 / 33 / 25 %)
   is saved as on a desktop.
-- **The rest of the Performance page** — Shading detail, Ambient
-  occlusion, Shadow quality, Grass detail, Glow effects, Idle grass
-  animation — works as on a desktop and is saved in the settings file
-  (`files/config/…`). Presentation and Editor frame limit don't apply:
-  both are `src/native_loop.rs`'s (the desktop window's own event loop,
-  which paces Mailbox frames to the refresh or the limit), and the
-  activity runs eframe's loop; the swapchain is vsync (`AutoVsync`:
-  `offscreen::present_mode`, as the standalone player's) and the display
-  sets the rate. Each row has an
-  environment switch (`RUSTUDIO_PERF_QUALITY`, `RUSTUDIO_PERF_RESOLUTION`,
-  `RUSTUDIO_PERF_DETAIL`, `RUSTUDIO_PERF_SSAO`, `RUSTUDIO_PERF_SHADOWS`,
-  `RUSTUDIO_PERF_GRASS`, `RUSTUDIO_PERF_BLOOM`, `RUSTUDIO_PERF_FPS`,
-  `RUSTUDIO_PERF_PRESENT`, `RUSTUDIO_PERF_IDLE`; the values are the
-  dialog's ids, `rustudio_settings.rs` `OPTS`) that wins over the saved
-  choice for the run.
+- **Mobile defaults on the Performance page**: Automatic graphics quality
+  starts at level 1 in weak-GPU mode and adapts upward only when sustained
+  frame times leave headroom; 3D resolution starts at 75%, shading detail
+  and texture quality at Low, the editor frame cap at 30 FPS, and presentation
+  waits for vsync (FIFO). These are defaults, not forced values: explicit
+  saved settings and `RUSTUDIO_PERF_*` environment overrides take precedence.
+  The 30 FPS cap paces continuous editor/play redraw requests; touch and
+  window events can still request an immediate frame. The remaining quality
+  controls follow the active level unless changed by the user. Environment
+  switches use the dialog's IDs (`rustudio_settings.rs` `OPTS`), including
+  `RUSTUDIO_PERF_QUALITY`, `RUSTUDIO_PERF_RESOLUTION`, `RUSTUDIO_PERF_DETAIL`,
+  `RUSTUDIO_PERF_SSAO`, `RUSTUDIO_PERF_SHADOWS`, `RUSTUDIO_PERF_GRASS`,
+  `RUSTUDIO_PERF_BLOOM`, `RUSTUDIO_PERF_FPS`, `RUSTUDIO_PERF_PRESENT`,
+  `RUSTUDIO_PERF_IDLE`, and `RUSTUDIO_PERF_TEXTURE_QUALITY`.
 - **View > GPU Driver** (`src/graphics_settings.rs`) names the adapter,
   backend and driver the 3D view runs on (Vulkan is the one wanted; a GL
   fallback is slow), says when weak-GPU mode is on and why, and on Android
